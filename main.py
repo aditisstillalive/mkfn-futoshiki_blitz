@@ -175,7 +175,7 @@ def solve(n, cells, ineqs):
         while m:
             b = m & -m
             m ^= b
-            d2 = dom[:]
+            d2 = dom[:] if m else dom  # the last value may reuse this node's list
             d2[best] = b
             if settle(d2, [best], 0):
                 r = search(d2)

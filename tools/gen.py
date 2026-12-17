@@ -114,6 +114,79 @@ def count(n, cells, ineqs, limit=2):
     return res[0], res[1]
 
 
+def fast_count(n, cells, ineqs, limit=2):
+    """Faster solution count for the minimisation loop: fixed-point propagation with singles,
+    inequality bounds and hidden singles, then branch on the fewest candidates."""
+    nn = n * n
+    full = (1 << n) - 1
+    units = [list(range(r * n, r * n + n)) for r in range(n)] + [list(range(c, nn, n)) for c in range(n)]
+    peers = [[j for j in units[i // n] + units[n + i % n] if j != i] for i in range(nn)]
+
+    def prop(d):
+        while True:
+            ch = False
+            for i in range(nn):
+                m = d[i]
+                if m and not m & (m - 1):
+                    for p in peers[i]:
+                        if d[p] & m:
+                            d[p] &= ~m
+                            if not d[p]:
+                                return False
+                            ch = True
+            for a, b in ineqs:
+                hb = d[b].bit_length()
+                na = d[a] & ((1 << (hb - 1)) - 1)
+                la = (d[a] & -d[a]).bit_length()
+                nb = d[b] & ~((1 << la) - 1)
+                if not na or not nb:
+                    return False
+                if na != d[a] or nb != d[b]:
+                    d[a], d[b] = na, nb
+                    ch = True
+            for u in units:
+                once = twice = 0
+                for c in u:
+                    twice |= once & d[c]
+                    once |= d[c]
+                if once != full:
+                    return False
+                uniq = once & ~twice
+                for c in u:
+                    y = d[c] & uniq
+                    if y and y != d[c]:
+                        if y & (y - 1):
+                            return False
+                        d[c] = y
+                        ch = True
+            if not ch:
+                return True
+
+    found = [0]
+
+    def rec(d):
+        if not prop(d):
+            return
+        best, bc = -1, 99
+        for i in range(nn):
+            k = bin(d[i]).count("1")
+            if 1 < k < bc:
+                best, bc = i, k
+        if best < 0:
+            found[0] += 1
+            return
+        m = d[best]
+        while m and found[0] < limit:
+            b = m & -m
+            m ^= b
+            e = d[:]
+            e[best] = b
+            rec(e)
+
+    rec([1 << (v - 1) if v else full for v in cells])
+    return found[0]
+
+
 def make(n, rng, p_ineq, p_given, minimal=True):
     sol = latin(n, rng)
     pairs = []
@@ -147,13 +220,15 @@ def make(n, rng, p_ineq, p_given, minimal=True):
             if kind == "g":
                 v = cells[x]
                 cells[x] = 0
-                if count(n, cells, [q for j, q in enumerate(ineqs) if j not in dropped])[0] != 1:
+                if fast_count(n, cells, [q for j, q in enumerate(ineqs) if j not in dropped]) != 1:
                     cells[x] = v
             else:
                 dropped.add(x)
-                if count(n, cells, [q for j, q in enumerate(ineqs) if j not in dropped])[0] != 1:
+                if fast_count(n, cells, [q for j, q in enumerate(ineqs) if j not in dropped]) != 1:
                     dropped.discard(x)
         ineqs = [q for j, q in enumerate(ineqs) if j not in dropped]
+    k, first = count(n, cells, ineqs)  # independent re-check of the finished puzzle
+    assert k == 1 and first == sol, "generator: puzzle not unique"
     return cells, ineqs, sol
 
 
