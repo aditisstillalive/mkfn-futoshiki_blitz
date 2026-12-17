@@ -6,7 +6,7 @@ Run by hand as `python3 main.py file.in` (or with stdin) to print the grids.
 """
 import os
 import sys
-from operator import add
+from _operator import add  # the C module itself: importing operator.py costs ~0.6 ms a run
 
 
 def place_unique(d, cells, u, push):
@@ -25,11 +25,15 @@ def place_unique(d, cells, u, push):
 def make_sweep(units, nn, full):
     """Row/column sweep: pigeonhole check (every value must still fit somewhere in the unit) and
     hidden singles (values held by exactly one cell). Values already placed in unit k are kept in
-    the done slot d[nn + k] (bit n set, so the slot never reads as a cell mask) and skipped."""
-    work = tuple((nn + k, u[0], u[1], u[2:]) for k, u in enumerate(units))
+    the done slot d[nn + k] (bit n set, so the slot never reads as a cell mask) and skipped.
+    Only the units named in the dirty bitmask (bit k = unit k) are looked at."""
+    work = {1 << k: (nn + k, u[0], u[1], u[2:], u) for k, u in enumerate(units)}
 
-    def sweep(d, push):
-        for slot, c0, c1, rest in work:
+    def sweep(d, push, dirty):
+        while dirty:
+            low = dirty & -dirty
+            dirty ^= low
+            slot, c0, c1, rest, cells = work[low]
             x = d[c0]
             y = d[c1]
             t = x & y
@@ -42,7 +46,7 @@ def make_sweep(units, nn, full):
                 return False
             u = o & ~(t | d[slot])
             if u:
-                if not place_unique(d, units[slot - nn], u, push):
+                if not place_unique(d, cells, u, push):
                     return False
                 d[slot] |= u
         return True
@@ -73,7 +77,8 @@ def build_tables(n):
     sweep = make_sweep(units, nn, full)
     rowof = [i // n for i in range(nn)]
     colof = [i % n for i in range(nn)]
-    return full, key, below, above, peers, sweep, rowof, colof
+    unitbits = [1 << r | 1 << (n + c) for r, c in zip(rowof, colof)]  # a cell's row and column
+    return full, key, below, above, peers, sweep, rowof, colof, unitbits
 
 
 DONE = 1600
@@ -86,21 +91,28 @@ def solve(n, cells, ineqs):
     t = TABLES.get(n)
     if t is None:
         t = TABLES[n] = build_tables(n)
-    full, key, below, above, peers, sweep, rowof, colof = t
+    full, key, below, above, peers, sweep, rowof, colof, ub = t
     nn = n * n
-    smaller = [() for _ in range(nn)]  # cells that must hold a smaller value
-    larger = [() for _ in range(nn)]   # cells that must hold a larger value
+    smaller = [()] * nn  # cells that must hold a smaller value
+    larger = [()] * nn   # cells that must hold a larger value
     linked = [False] * nn  # cells on an inequality: a shrink can move their bounds
+    # MRV tie-break: among cells with equally few candidates, the one on most inequalities
+    bias = [0] * (nn + 2 * n)
     for a, b in ineqs:
         larger[a] += (b,)
         smaller[b] += (a,)
         linked[a] = linked[b] = True
+        bias[a] -= 1
+        bias[b] -= 1
 
-    def propagate(dom, stack):
+    def propagate(dom, stack, dirty):
+        """Drain the stack of changed cells; return the dirty units, or -1 on a contradiction.
+        Every changed cell is either pushed (its units marked when it is popped) or marked here."""
         pop_ = stack.pop
         push = stack.append
         while stack:
             c = pop_()
+            dirty |= ub[c]
             m = dom[c]
             if not m & (m - 1):
                 nm = ~m
@@ -109,11 +121,13 @@ def solve(n, cells, ineqs):
                     if d & m:
                         d &= nm
                         if not d:
-                            return False
+                            return -1
                         dom[p] = d
                         # only a new single or a cell with inequalities has work to pass on
                         if linked[p] or not d & (d - 1):
                             push(p)
+                        else:
+                            dirty |= ub[p]
             s = smaller[c]
             if s:
                 lim = below[m]
@@ -122,7 +136,7 @@ def solve(n, cells, ineqs):
                     nd = d & lim
                     if nd != d:
                         if not nd:
-                            return False
+                            return -1
                         dom[p] = nd
                         push(p)
             s = larger[c]
@@ -133,25 +147,23 @@ def solve(n, cells, ineqs):
                     nd = d & lim
                     if nd != d:
                         if not nd:
-                            return False
+                            return -1
                         dom[p] = nd
                         push(p)
-        return True
+        return dirty
 
-    def settle(dom, stack):
-        """Propagate, then apply hidden singles per row/column, to a fixed point."""
+    def settle(dom, stack, dirty):
+        """Propagate, then apply hidden singles to the touched rows/columns, to a fixed point."""
         push = stack.append
         while True:
-            if not propagate(dom, stack):
-                return False
-            if not sweep(dom, push):
+            dirty = propagate(dom, stack, dirty)
+            if dirty < 0 or not sweep(dom, push, dirty):
                 return False
             if not stack:
                 return True
+            dirty = 0
 
     kget = key.__getitem__
-    # MRV tie-break: among cells with equally few candidates, the one on most inequalities
-    bias = [-len(smaller[i]) - len(larger[i]) for i in range(nn)] + [0] * (2 * n)
 
     def search(dom):
         ks = list(map(add, map(kget, dom), bias))
@@ -165,7 +177,7 @@ def solve(n, cells, ineqs):
             m ^= b
             d2 = dom[:]
             d2[best] = b
-            if settle(d2, [best]):
+            if settle(d2, [best], 0):
                 r = search(d2)
                 if r is not None:
                     return r
@@ -179,7 +191,7 @@ def solve(n, cells, ineqs):
     # then the cells that still have work: new singles and every cell on an inequality
     stack = [i for i in range(nn) if linked[i] or not (bits[i] or dom[i] & (dom[i] - 1))]
     dom += [full + 1] * (2 * n)  # one done slot per row and column
-    if not settle(dom, stack):
+    if not settle(dom, stack, (1 << 2 * n) - 1):  # every row and column checked once
         return None
     return search(dom)
 
@@ -218,8 +230,12 @@ def main():
     outd = os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output"
     names = [x for x in os.listdir(ind) if x.endswith(".in")] if os.path.isdir(ind) else []
     if not names:
-        sys.stdout.write(solve_text(sys.stdin.read()))
+        # by hand: `python3 main.py < batch.in` (grading closes stdin and always mounts a file)
+        data = sys.stdin.read() if sys.stdin else ""
+        if data.strip():
+            sys.stdout.write(solve_text(data))
         return
+    os.makedirs(outd, exist_ok=True)
     for name in names:
         with open(os.path.join(ind, name)) as f:
             text = solve_text(f.read())
