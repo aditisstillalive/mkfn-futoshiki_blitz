@@ -25,11 +25,11 @@ def place_unique(d, cells, u, push):
 def make_sweep(units, nn, full):
     """Row/column sweep: pigeonhole check (every value must still fit somewhere in the unit) and
     hidden singles (values held by exactly one cell). Values already placed in unit k are kept in
-    the done slot d[nn + k] (bit n set, so the slot never reads as a cell mask) and skipped.
+    the done list dn[k] (copied per search node beside the cell list) and skipped.
     Only the units named in the dirty bitmask (bit k = unit k) are looked at."""
-    work = {1 << k: (nn + k, u[0], u[1], u[2:], u) for k, u in enumerate(units)}
+    work = {1 << k: (k, u[0], u[1], u[2:], u) for k, u in enumerate(units)}
 
-    def sweep(d, push, dirty):
+    def sweep(d, dn, push, dirty):
         while dirty:
             low = dirty & -dirty
             dirty ^= low
@@ -44,11 +44,11 @@ def make_sweep(units, nn, full):
                 o |= x
             if o != full:
                 return False
-            u = o & ~(t | d[slot])
+            u = o & ~(t | dn[slot])
             if u:
                 if not place_unique(d, cells, u, push):
                     return False
-                d[slot] |= u
+                dn[slot] |= u
         return True
 
     return sweep
@@ -58,8 +58,8 @@ def build_tables(n):
     """Per-size constants: full mask, MRV key, inequality bound tables, peers, units, sweep."""
     full = (1 << n) - 1
     # key[m]: 16 x candidate count of an open cell (a cell's inequality degree is taken off it to
-    # break ties); DONE for a decided cell or a unit's done slot (bit n set)
-    key = [bin(m).count("1") * 16 for m in range(full + 1)] + [DONE] * (full + 1)
+    # break ties); DONE for a decided cell
+    key = [bin(m).count("1") * 16 for m in range(full + 1)]
     for b in range(n):
         key[1 << b] = DONE
     # below[m]: values strictly smaller than the largest value of m
@@ -97,7 +97,7 @@ def solve(n, cells, ineqs):
     larger = [()] * nn   # cells that must hold a larger value
     linked = [False] * nn  # cells on an inequality: a shrink can move their bounds
     # MRV tie-break: among cells with equally few candidates, the one on most inequalities
-    bias = [0] * (nn + 2 * n)
+    bias = [0] * nn
     for a, b in ineqs:
         larger[a] += (b,)
         smaller[b] += (a,)
@@ -152,12 +152,12 @@ def solve(n, cells, ineqs):
                         push(p)
         return dirty
 
-    def settle(dom, stack, dirty):
+    def settle(dom, dn, stack, dirty):
         """Propagate, then apply hidden singles to the touched rows/columns, to a fixed point."""
         push = stack.append
         while True:
             dirty = propagate(dom, stack, dirty)
-            if dirty < 0 or not sweep(dom, push, dirty):
+            if dirty < 0 or not sweep(dom, dn, push, dirty):
                 return False
             if not stack:
                 return True
@@ -165,20 +165,25 @@ def solve(n, cells, ineqs):
 
     kget = key.__getitem__
 
-    def search(dom):
+    def search(dom, dn):
         ks = list(map(add, map(kget, dom), bias))
         k = min(ks)
-        if k >= DONE - 8:
+        if k >= DONE - 4:  # open cells key at most 16 * 8; a cell has at most 4 inequalities
             return dom
         best = ks.index(k)
         m = dom[best]
         while m:
             b = m & -m
             m ^= b
-            d2 = dom[:] if m else dom  # the last value may reuse this node's list
+            if m:
+                d2 = dom[:]
+                e2 = dn[:]
+            else:  # the last value may reuse this node's lists
+                d2 = dom
+                e2 = dn
             d2[best] = b
-            if settle(d2, [best], 0):
-                r = search(d2)
+            if settle(d2, e2, [best], 0):
+                r = search(d2, e2)
                 if r is not None:
                     return r
         return None
@@ -190,10 +195,10 @@ def solve(n, cells, ineqs):
     dom = [b or full & ~(ru[r] | cu[c]) for b, r, c in zip(bits, rowof, colof)]
     # then the cells that still have work: new singles and every cell on an inequality
     stack = [i for i in range(nn) if linked[i] or not (bits[i] or dom[i] & (dom[i] - 1))]
-    dom += [full + 1] * (2 * n)  # one done slot per row and column
-    if not settle(dom, stack, (1 << 2 * n) - 1):  # every row and column checked once
+    dn = [0] * (2 * n)  # values already placed, per row then per column
+    if not settle(dom, dn, stack, (1 << 2 * n) - 1):  # every row and column checked once
         return None
-    return search(dom)
+    return search(dom, dn)
 
 
 NAME = {1 << i: str(i + 1) for i in range(8)}  # decided mask -> its number as text
